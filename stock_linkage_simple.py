@@ -1556,6 +1556,977 @@ def _pulse_live_payload():
     return data
 
 
+# ===================== F 页：风向标（亮瞎眼的一致 → 属性发散 → 题材结构 → 10 日轨迹） =====================
+_FX_MV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'mv_map.json')
+_fx_mv = {}              # code → 总市值（亿）
+_fx_hist_cache = {}      # 'YYYY-MM-DD' → 历史日涨停条目（历史日不变，进程内长缓存）
+_fx_payload_cache = {}   # (date or '') → (ts, payload)
+_FX_KIND_NAME = {'yz_up': '一字晋级', 'open_up': '开盘晋级', 'rebound': '断板反包', 'yz_first': '首板一字', 'fast': '开盘快封', 'big': '大市值大涨'}
+_FX_KIND_ORDER = ['yz_up', 'open_up', 'rebound', 'yz_first', 'fast', 'big']
+
+
+def _fx_mv_update(rows):
+    """从全市场快照里记下总市值（亿）；落盘供非盘中/重启后使用。"""
+    got = False
+    for r in rows or []:
+        v = r.get('mv')
+        if v:
+            _fx_mv[r['stock_code']] = round(float(v), 1)
+            got = True
+    if got:
+        try:
+            with open(_FX_MV_FILE + '.tmp', 'w', encoding='utf-8') as fh:
+                json.dump(_fx_mv, fh)
+            os.replace(_FX_MV_FILE + '.tmp', _FX_MV_FILE)
+        except Exception:
+            pass
+
+
+def _fx_mv_load():
+    if _fx_mv:
+        return
+    try:
+        with open(_FX_MV_FILE, 'r', encoding='utf-8') as fh:
+            _fx_mv.update(json.load(fh))
+    except Exception:
+        pass
+
+
+def _fx_limit(code):
+    if code[:2] in ('30', '68'):
+        return 20.0
+    if code[:1] in ('4', '8', '9'):
+        return 30.0
+    return 10.0
+
+
+def _fx_alias(tag):
+    """属性的各种叫法：全名 + 括号内/括号外（「数字经济(量子科技)」→ 数字经济、量子科技）。"""
+    out = {tag}
+    m = _re.match(r'^(.*?)[(（](.*?)[)）]\s*$', tag or '')
+    if m:
+        out.update(x.strip() for x in m.groups() if x and x.strip())
+    return out
+
+
+def _fx_fmt_day(ymd):
+    return '%s-%s-%s' % (ymd[:4], ymd[4:6], ymd[6:]) if ymd and len(ymd) == 8 else ''
+
+
+def _fx_hms(ft):
+    if not ft:
+        return ''
+    s = '%06d' % ft
+    return '%s:%s' % (s[:2], s[2:4])
+
+
+def _fx_zt_codes(day):
+    _kpl_ensure_loaded()
+    return {str(r.get('stock_code')) for r in (_kpl_rows_by_date.get(day, []) or []) if r.get('stock_code')}
+
+
+_fx_cls_rev = {}
+_fx_dict_rev = {}       # code → [概念名]（同花顺风格概念字典）
+# F 页额外去掉的泛概念（所有权/区域/交易所通道/行业大类，不具备“当日发酵”的指向性）
+_FX_GENERIC = {
+    '国企改革', '央企改革', '地方国企', '央企国企改革', '国资改革', '国企', '央企', '混改', '国有企业',
+    '西部开发', '东北振兴', '中部崛起', '一带一路', '京津冀', '长三角', '粤港澳大湾区', '大湾区', '成渝经济圈',
+    '深股通', '沪股通', '融资融券', '转融券', '专精特新', '小盘股', '次新股', '低价股', '破净股', '高股息', '社保重仓', '基金重仓', 'MSCI',
+    '软件开发', '计算机设备', '通用设备', '专用设备', '电子元件', '通信设备', '其他电子', '光学光电子', '电力', '建筑装饰',
+}
+
+
+def _fx_generic(t):
+    t = (t or '').strip()
+    if not t or t in _FX_GENERIC or _tws_is_generic_tag(t) or t in _MAB_GENERIC_EXTRA:
+        return True
+    return t.endswith('改革') or t.endswith('振兴') or t.endswith('股通') or t.endswith('经济圈')
+
+
+def _fx_finalize(items):
+    """属性集 = 开盘啦 板块+tags（去泛概念）+ 补充属性（开盘红行业板块/标签、财联社板块）。
+    补充属性只在「当日开盘啦已出现过的属性名」里生效（用来把江南化工这类漏标的票并入化工），不会凭空造出软件开发之类的大类。"""
+    vocab = {t for x in items for t in (x.get('core') or []) if not _fx_generic(t)}
+    for x in items:
+        rt = x.get('rt') or []
+        tags = [t for t in rt if not _fx_generic(t)] + [t for t in (x.get('core') or []) if t not in rt and not _fx_generic(t)]
+        for t in x.get('extra') or []:
+            if t in vocab and t not in tags and not _fx_generic(t):
+                tags.append(t)
+        x['tags'] = tags
+
+
+def _fx_extra_attrs(code, name):
+    """属性集 = 板块 + tags：开盘啦标签（涨停时间轴自带）之外，再并入开盘红行业板块/标签、财联社板块（江南化工 → 化工）。"""
+    if not _fx_cls_rev:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'concept_stock', 'cls_concept_stock.json'), encoding='utf-8') as fh:
+                for k, v in (json.load(fh).get('reverse') or {}).items():
+                    _fx_cls_rev[k] = list(v)
+        except Exception as exc:
+            print('[F页] 财联社板块读取失败: %s' % exc)
+            _fx_cls_rev['__none__'] = []
+    if not _fx_dict_rev:
+        try:
+            import csv
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'concept_stock', 'stock_concept_dict.csv'), encoding='utf-8-sig') as fh:
+                for r in csv.DictReader(fh):
+                    _fx_dict_rev[str(r.get('code') or '').zfill(6)] = [x for x in (r.get('concept') or '').split('|') if x]
+        except Exception as exc:
+            print('[F页] 概念字典读取失败: %s' % exc)
+        _fx_dict_rev.setdefault('__none__', [])
+    rec = _kph_industry_reverse.get(code or '') or {}
+    out = []
+    for t in list(rec.get('concepts') or []) + list(rec.get('tags') or []) + list(_fx_cls_rev.get(name or '', [])) + list(_fx_dict_rev.get(code or '', [])):
+        t = (t or '').strip()
+        if t and t not in out and not _tws_is_generic_tag(t) and t not in _MAB_GENERIC_EXTRA:
+            out.append(t)
+    return out
+
+
+def _fx_split_mab(mab, theme=''):
+    """mab → (涨停原因标签/简介拆出的标签 rt, 开盘啦板块 plate)。p=0 为原因标签，p=1 为板块。"""
+    rt, plate = [], []
+    for m in mab or []:
+        t = ((m.get('t') if isinstance(m, dict) else m) or '').strip()
+        if not t:
+            continue
+        lst = plate if (isinstance(m, dict) and m.get('p') == 1) else rt
+        if t not in lst:
+            lst.append(t)
+    if not rt and not plate and theme:
+        rt = [str(theme).strip()]
+    return rt, plate
+
+
+_fx_row_idx = {}
+_fx_prof_cache = {}
+
+
+def _fx_kpl_row(code, day):
+    """开盘啦涨停记录（含 plate_name / concepts）：当日行优先，其次盘中合成行，再取 day 之前最近一条。"""
+    idx = _fx_row_idx.get(day)
+    if idx is None:
+        _kpl_ensure_loaded()
+        idx = {str(r.get('stock_code')): r for r in (_kpl_rows_by_date.get(day, []) or []) if r.get('stock_code')}
+        if len(_fx_row_idx) > 30:
+            _fx_row_idx.clear()
+        _fx_row_idx[day] = idx
+    r = idx.get(code)
+    if r:
+        return r
+    for r in (_kpl_today_live_rows() or []):
+        if str(r.get('stock_code') or '') == code:
+            return r
+    recs = [x for x in (_kpl_rows_by_stock.get(code) or []) if (x.get('date') or '') <= day]
+    return max(recs, key=lambda x: x.get('date', '')) if recs else {}
+
+
+def _fx_rt_plate(code, day, mab=None, theme=''):
+    """属性只取开盘啦的数据，分两轮：
+    第一轮 rt = 涨停原因 + 简介（reason_tag / reason_brief，AAA+BBB 拆开）；
+    第二轮 aux = 开盘啦的 板块 + tags（与个股查询页/K 线弹框「开盘啦」同一份，再并入涨停记录的板块/概念）。去泛概念，rt 中已有的不重复。"""
+    def ok(t):
+        return bool(t) and not _fx_generic(t)
+    rt, aux = [], []
+    try:
+        kpl = _kpl_resolve_stock_kpl(code, day) or {}
+    except Exception:
+        kpl = {}
+    if kpl:
+        for t in _split_reason_tag(kpl.get('reason_tag') or '', kpl.get('reason_brief') or ''):
+            t = (t or '').strip()
+            if ok(t) and t not in rt:
+                rt.append(t)
+    row = _fx_kpl_row(code, day) or {}
+    # 开盘啦「板块 + tags」= 个股查询页 / K 线弹框里「开盘啦」显示的那份（_sq_profile_lists：所属板块 + 全部 tags），再并入当日涨停记录的板块/概念
+    prof = _fx_prof_cache.get(code)
+    if prof is None or time.time() - prof[0] > 600:
+        try:
+            pl, tg = _sq_profile_lists(code)
+        except Exception:
+            pl, tg = [], []
+        prof = (time.time(), list(pl) + list(tg))
+        _fx_prof_cache[code] = prof
+    for t in prof[1] + [x.strip() for x in str(row.get('plate_name') or kpl.get('plate_name') or '').split(',')] + \
+             [x.strip() for x in str(row.get('concepts') or '').replace(',', '、').split('、')]:
+        if ok(t) and t not in rt and t not in aux:
+            aux.append(t)
+    if not rt and not aux:
+        rt, plate = _fx_split_mab(mab, theme)
+        rt = [t for t in rt if ok(t)]
+        aux = [t for t in plate if ok(t) and t not in rt]
+    return rt, aux
+
+
+def _fx_items_from_timeline(tl, day=''):
+    out = []
+    for it in tl or []:
+        code = str(it.get('code') or '')
+        if not code or _sq_is_st(it.get('name')):
+            continue
+        try:
+            ft = int(it.get('first_time') or 0)
+        except (TypeError, ValueError):
+            ft = 0
+        if it.get('_zb'):
+            continue                       # 炸板票由 _fx_zb_items 单独补全（保证不漏）
+        rt, plate = _fx_rt_plate(code, day, it.get('mab'), it.get('theme'))
+        core = rt + [t for t in plate if t not in rt]              # 涨停原因标签/简介(主) + 开盘啦板块(辅)
+        tags = list(core)
+        extra = []                                                 # 只用开盘啦数据（原因+简介 → 板块+tags），不再引入其他来源
+        out.append({'code': code, 'name': it.get('name') or code, 'ft': ft if 0 < ft < 999999 else 0,
+                    'lb': max(1, int(it.get('lianban') or 1)), 'tags': tags, 'core': core, 'rt': rt, 'aux': plate, 'extra': extra,
+                    'zb': 1 if it.get('_zb') else 0, 'zbn': int(it.get('_zbn') or 0), 'board': _pulse_board(code)})
+    return out
+
+
+def _fx_hist_items(day):
+    got = _fx_hist_cache.get(day)
+    if got is None:
+        got = _fx_items_from_timeline(_build_timeline_for_date(day).get('timeline'), day)
+        zbn = _pulse_hist_zbn(day.replace('-', ''))
+        for x in got:
+            x['zbn'] = zbn.get(x['code'], 0)
+        _fx_finalize(got)
+        _fx_hist_cache[day] = got
+    return got
+
+
+def _fx_zb_items(day, live, have):
+    """当日炸板（上板后炸开、未回封）的票：全部纳入（无标签的也保留，进「无属性」）。"""
+    out = []
+    for code, z in _pulse_zb_pool(day.replace('-', ''), live).items():
+        if code in have or _sq_is_st(z['name']):
+            continue
+        try:
+            rt, plate = _fx_rt_plate(code, day)
+        except Exception:
+            rt, plate = [], []
+        tags = rt + [t for t in plate if t not in rt]
+        if not tags and z['industry']:
+            rt = [z['industry']]
+            tags = list(rt)
+        core = list(tags)
+        out.append({'code': code, 'name': z['name'], 'ft': z['ft'], 'lb': 1, 'tags': tags, 'core': core, 'rt': rt, 'aux': plate, 'extra': [], 'zb': 1, 'zbn': z['n'], 'board': _pulse_board(code)})
+    return out
+
+
+def _fx_prev_days(day, n):
+    """day（YYYY-MM-DD）之前 n 个交易日（由近到远，YYYY-MM-DD）。"""
+    ymd = day.replace('-', '')
+    out = []
+    for k in range(1, n + 1):
+        p = _kpl_lagged_day(ymd, -k)
+        if not p:
+            break
+        out.append(_fx_fmt_day(p))
+    return out
+
+
+def _fx_classify(items, day):
+    """亮瞎眼一致：一字晋级 / 开盘晋级 / 断板反包（2 天内）/ 首板一字。"""
+    pf = _fx_prev_days(day, 3)
+    while len(pf) < 3:
+        pf.append('')
+    zs = [_fx_zt_codes(d) if d else set() for d in pf]
+    res = []
+    for it in items:
+        if it['zb']:
+            continue
+        code, lb, ft = it['code'], it['lb'], it['ft']
+        yz = bool(ft) and ft <= 92530
+        kind = ''
+        if lb >= 2 and yz:
+            kind = 'yz_up'
+        elif lb >= 2 and ft and ft <= 93100:
+            kind = 'open_up'
+        elif lb == 1 and code not in zs[0]:
+            broke2 = (pf[1] and code in zs[1] and _kpl_compute_lianban(code, pf[1]) >= 2) or \
+                     (pf[2] and code not in zs[1] and code in zs[2] and _kpl_compute_lianban(code, pf[2]) >= 2)
+            if broke2 and ft and ft <= 94000:
+                kind = 'rebound'       # 断板 2 天内、开盘 10 分钟内（≤9:40）反包上板；尾盘/盘中晚封的反包不算风向标
+            elif not broke2 and yz:
+                kind = 'yz_first'
+        if not kind and ft and 92530 < ft < 93600:
+            kind = 'fast'          # 9:36 之前（含 9:35:xx）封板都算开盘快封（首板/连板均算），一字与开盘晋级已在上面归类
+        if kind:
+            res.append(dict(it, kind=kind, yz=yz))
+    return res
+
+
+def _fx_stock_brief(x):
+    return {'code': x['code'], 'name': x['name'], 't': _fx_hms(x['ft']), 'lb': x['lb'], 'board': x['board'],
+            'yz': 1 if (x['ft'] and x['ft'] <= 92530) else 0, 'zbn': x.get('zbn', 0), 'zb': x.get('zb', 0),
+            'rt': list(x.get('rt') or []), 'aux': list(x.get('aux') or [])}
+
+
+def _fx_followers(a, by_tag):
+    """a 的各属性下的跟风涨停（晚于 a 封板）。每只跟风票只归入跟风数最多的属性；返回 [{tag, stocks}]，按只数降序。"""
+    cand = []
+    for t in a['tags']:
+        fl = [x for x in by_tag.get(t, []) if x['code'] != a['code'] and (not a['ft'] or x['ft'] > a['ft'] or not x['ft'])]
+        if fl:
+            cand.append((t, fl))
+    cand.sort(key=lambda p: -len(p[1]))
+    seen, out = set(), []
+    for t, fl in cand:
+        fl = [x for x in fl if x['code'] not in seen]
+        if not fl:
+            continue
+        seen.update(x['code'] for x in fl)
+        out.append({'tag': t, 'n': len(fl), 'stocks': [_fx_stock_brief(x) for x in fl[:14]]})
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _fx_merge_tags(stats):
+    """成员完全相同的属性合并（{tag: set(codes)} → [(names, codes)]），名称里挑出现天数多的靠前。"""
+    groups = {}
+    for t, codes in stats.items():
+        groups.setdefault(frozenset(codes), []).append(t)
+    return [(ts, set(k)) for k, ts in groups.items()]
+
+
+def _fx_big_caps(day, live_rows, by_tag, taken):
+    _fx_mv_load()
+    out = []
+    rows = []
+    if live_rows:
+        for r in live_rows:
+            rows.append((r['stock_code'], r.get('stock_name') or '', r.get('change_pct'), r.get('open'), r.get('pre_close')))
+    else:
+        try:
+            import sqlite3
+            con = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'stocks_kline.db'))
+            for code, pct, op, pc in con.execute('select stock_code,change_pct,open,prev_close from kline_daily where trade_date=? and change_pct>=3',
+                                                  (day,)):
+                rows.append((code, '', pct, op, pc))
+            con.close()
+        except Exception:
+            rows = []
+    names = {}
+    for code, name, pct, op, pc in rows:
+        mv = _fx_mv.get(code)
+        if not mv or mv < 500 or pct is None or pct < 3 or code in taken:
+            continue
+        name = name or _sq_all_stock_names().get(code) or ''
+        if name and _sq_is_st(name):
+            continue
+        out.append([code, name, pct, op, pc, mv])
+    out.sort(key=lambda r: -r[2])
+    cards = []
+    for code, name, pct, op, pc, mv in out[:24]:
+        try:
+            kpl = _kpl_resolve_stock_kpl(code, day) or {}
+        except Exception:
+            kpl = {}
+        if not name:
+            name = _sq_all_stock_names().get(code) or kpl.get('stock_name') or code
+        tags = [m['t'] for m in _tws_mab_tags(kpl)] if kpl else []
+        try:
+            b_rt, b_aux = _fx_rt_plate(code, day, _tws_mab_tags(kpl) if kpl else None, '')
+        except Exception:
+            b_rt, b_aux = [], list(tags)
+        a = {'code': code, 'name': name, 'ft': 0, 'lb': 1, 'tags': tags, 'board': _pulse_board(code)}
+        op_pct = round((op / pc - 1) * 100, 2) if (op and pc) else None
+        cards.append({'code': code, 'name': name, 'board': a['board'], 'kind': 'big', 'lb': 0, 't': '', 'yz': 0,
+                      'mv': round(mv), 'pct': round(pct, 2), 'open_pct': op_pct, 'tags': tags, 'rt': b_rt, 'aux': b_aux})
+    return cards
+
+
+def _fx_ferment(day, items):
+    """检验「盘中发酵的票都是一字/开盘快封的票带出来的」：
+    晚封票 = 9:40 之后首封的涨停；若它所属某个属性里有 9:40 前就封板的票（含一字）→「开盘带头」；
+    否则若该属性里有昨日涨停的票 → 「昨日带头」（隔日发酵）；否则 → 「自发」。同时按属性统计（属性内晚封 ≥3 只连成一波才算发酵属性）。"""
+    sealed = [x for x in items if not x['zb'] and x['ft']]
+    early = {x['code'] for x in sealed if x['ft'] <= 94000}
+    late = [x for x in sealed if x['ft'] > 94000]
+    p1 = _fx_prev_days(day, 1)
+    zs1 = _fx_zt_codes(p1[0]) if p1 else set()
+    by_tag = {}
+    for x in sealed:
+        for t in x['tags']:
+            by_tag.setdefault(t, set()).add(x['code'])
+    groups = [(ts, codes) for ts, codes in _fx_merge_tags({t: c for t, c in by_tag.items() if len(c) >= 2})]
+    by_code = {x['code']: x for x in sealed}
+
+    def kind(codes, me=None):
+        rest = codes - ({me} if me else set())
+        if rest & early:
+            return 'lead'
+        if rest & zs1:
+            return 'prev'
+        return 'none'
+    st = {'late': len(late), 'late_lead': 0, 'late_prev': 0, 'late_none': 0, 'a': 0, 'a_lead': 0, 'a_prev': 0, 'a_none': 0}
+    for x in late:
+        ks = [kind(codes, x['code']) for ts, codes in groups if x['code'] in codes]
+        k = 'lead' if 'lead' in ks else ('prev' if 'prev' in ks else 'none')
+        st['late_' + k] += 1
+    for ts, codes in groups:
+        lates = sorted([by_code[c] for c in codes if c in by_code and by_code[c]['ft'] > 94000], key=lambda x: x['ft'])
+        if len(lates) < 3 or max(w['n'] for w in _fx_waves(lates)) < 3:
+            continue
+        st['a'] += 1
+        st['a_' + kind(codes)] += 1
+    return st
+
+
+def _fx_ferment_next(day, items):
+    """晚封（9:40 后首封）涨停票按来源分类（开盘带头 / 昨日带头 / 自发），并统计第二天是否继续涨停（晋级）。
+    返回 {类别: [n, 次日涨停数]}；早封票单列 early。下一个交易日没有数据时返回 None。"""
+    nd = _kpl_lagged_day(day.replace('-', ''), 1)
+    nxt = _fx_fmt_day(nd) if nd else ''
+    if not nxt or not _kpl_rows_by_date.get(nxt):
+        return None
+    zn = _fx_zt_codes(nxt)
+    sealed = [x for x in items if not x['zb'] and x['ft']]
+    early = {x['code'] for x in sealed if x['ft'] <= 94000}
+    p1 = _fx_prev_days(day, 1)
+    zs1 = _fx_zt_codes(p1[0]) if p1 else set()
+    by_tag = {}
+    for x in sealed:
+        for t in x['tags']:
+            by_tag.setdefault(t, set()).add(x['code'])
+    groups = [codes for ts, codes in _fx_merge_tags({t: c for t, c in by_tag.items() if len(c) >= 2})]
+    out = {'early': [0, 0], 'lead': [0, 0], 'prev': [0, 0], 'none': [0, 0], 'none_first': [0, 0], 'none_alone': [0, 0]}
+    for x in sealed:
+        up = 1 if x['code'] in zn else 0
+        if x['ft'] <= 94000:
+            out['early'][0] += 1; out['early'][1] += up
+            continue
+        mates = set()
+        for codes in groups:
+            if x['code'] in codes:
+                mates |= codes
+        mates.discard(x['code'])
+        k = 'lead' if mates & early else ('prev' if mates & zs1 else 'none')
+        out[k][0] += 1; out[k][1] += up
+        if k == 'none':
+            if x['lb'] == 1:
+                out['none_first'][0] += 1; out['none_first'][1] += up
+            if not mates:
+                out['none_alone'][0] += 1; out['none_alone'][1] += up
+    return out
+
+
+def _fx_day_summary(day, items, dz):
+    sealed = [x for x in items if not x['zb']]
+    top = max(sealed, key=lambda x: (x['lb'], -x['ft'])) if sealed else None
+    bytag = {}
+    for x in sealed:
+        for t in x['tags']:
+            bytag.setdefault(t, set()).add(x['code'])
+    merged = sorted(_fx_merge_tags({t: c for t, c in bytag.items() if len(c) >= 2}), key=lambda p: -len(p[1]))[:4]
+    cnt = {}
+    for d in dz:
+        cnt[d['kind']] = cnt.get(d['kind'], 0) + 1
+    return {'date': day, 'ferment': _fx_ferment(day, items), 'zt': len(sealed), 'zb': sum(1 for x in items if x['zb']),
+            'maxlb': top['lb'] if top else 0, 'maxlb_name': top['name'] if top else '',
+            'dz': cnt, 'tags': [{'tag': ts[0], 'n': len(c)} for ts, c in merged],
+            'dz_names': [d['name'] for d in dz[:6]]}
+
+
+def _fx_waves(members):
+    """同一属性的涨停股按封板时间排序，相邻 ≤10 分钟连成一波（与首页「属性脉冲」同口径，午休不计）。"""
+    arr = sorted(members, key=lambda x: (x['ft'] or 999999, x['code']))
+    waves, cur, last = [], [], None
+    for x in arr:
+        sec = _pulse_sec({'first_time': x['ft']}) if x['ft'] else None
+        ts = _pulse_ts(sec) if sec is not None else last
+        if cur and ts is not None and last is not None and ts - last > 600:
+            waves.append(cur)
+            cur = []
+        cur.append(x)
+        if ts is not None:
+            last = ts
+    if cur:
+        waves.append(cur)
+    return [{'t0': _fx_hms(w[0]['ft']), 't1': _fx_hms(w[-1]['ft']), 'n': len(w), 'stocks': [_fx_stock_brief(x) for x in w]} for w in waves]
+
+
+def _fx_attrs(sealed, by_tag, cards, zbs):
+    """属性发酵树（保证当日每只涨停都在树上）：
+    ① 有开盘带头票的属性：带头票 → 按时间连成的各波跟风；跟风票归入「带头票最多（其次成员最多）」的属性；
+    ② 其余涨停按其成员最多的属性归入「其他属性」树（无开盘带头）；③ 找不到同属性的票进「孤票」。"""
+    leaders = {c['code']: c for c in cards if c['kind'] != 'big'}
+    groups = _fx_merge_tags({t: {x['code'] for x in by_tag[t]} for t in by_tag if len(by_tag[t]) >= 2})
+    by_code = {x['code']: x for x in sealed}
+
+    def zb_of(ts):
+        return [_fx_stock_brief(x) for x in zbs if any(t in x['tags'] for t in ts)]
+
+    core_tags = set()
+    for x in list(sealed) + list(zbs):
+        core_tags.update(x.get('core') or [])
+    iscore = lambda g: 1 if any(t in core_tags for t in g[0]) else 0       # 开盘啦板块+tags 优先于财联社/开盘红补充
+    with_lead = [g for g in groups if any(c in leaders for c in g[1])]
+    nlead = lambda g: sum(1 for c in g[1] if c in leaders)
+    prim = lambda g, x: any(t in (x.get('rt') or []) for t in g[0])        # 第一轮：该属性是这只票的涨停原因/简介
+    auxm = lambda g, x: any(t in (x.get('aux') or []) for t in g[0])       # 第二轮：该属性是这只票的开盘啦板块/tags
+    trees = {}                                                             # gid → {'g': group, 'fol': set(跟风票)}
+    gmap = {id(g): g for g in groups}
+    placed = set()
+
+    def put(g, code):
+        trees.setdefault(id(g), {'g': g, 'fol': set()})['fol'].add(code)
+        placed.add(code)
+    nonlead = [c for c in by_code if c not in leaders]
+    # A. 涨停原因标签/简介 → 有开盘带头票的属性（原因标签对应的属性都挂，如 化工+核电）
+    for code in nonlead:
+        x = by_code[code]
+        for g in with_lead:
+            if code in g[1] and prim(g, x):
+                put(g, code)
+    # B. 涨停原因标签/简介 → 其余属性（无带头票），同属性 ≥2 只才成树
+    pickB = {}
+    for code in nonlead:
+        if code in placed:
+            continue
+        x = by_code[code]
+        for g in groups:
+            if code in g[1] and prim(g, x):
+                pickB.setdefault(id(g), []).append(code)
+    for gid, codes in pickB.items():
+        if gid in trees or len(codes) >= 2:
+            for c in codes:
+                put(gmap[gid], c)
+    # C. 原因标签匹配不了 → 用板块 + tags 去匹配已有的树（归到成员最多/带头票最多的那棵）
+    for code in nonlead:
+        if code in placed:
+            continue
+        cands = [g for g in groups if code in g[1] and id(g) in trees and auxm(g, by_code[code])]
+        if cands:
+            put(max(cands, key=lambda g: (nlead(g), len(g[1]))), code)
+    # D. 还剩的票之间，若板块 + tags 能凑成 ≥2 只的属性，也尽量归在一起
+    while True:
+        pickD = {}
+        for code in nonlead:
+            if code in placed:
+                continue
+            for g in groups:
+                if code in g[1] and auxm(g, by_code[code]):
+                    pickD.setdefault(id(g), []).append(code)
+        pickD = {gid: cs for gid, cs in pickD.items() if len(cs) >= 2}
+        if not pickD:
+            break
+        gid = max(pickD, key=lambda k: (len(pickD[k]), len(gmap[k][1])))
+        for c in pickD[gid]:
+            put(gmap[gid], c)
+    out, others, attached = [], [], set()
+    for t in trees.values():
+        g = t['g']
+        ts, codes = g
+        lds = sorted([leaders[c] for c in codes if c in leaders], key=lambda c: (c['sec'], -(c['fund'] or 0)))
+        fol = [by_code[c] for c in t['fol']]
+        if not fol:
+            continue
+        item = {'tags': ts[:3], 'n': len(lds) + len(fol), 'leaders': lds, 'waves': _fx_waves(fol), 'zb': zb_of(ts)}
+        if lds:
+            attached.update(c['code'] for c in lds)
+            out.append(item)
+        else:
+            others.append(item)
+    out.sort(key=lambda a: -a['n'])
+    others.sort(key=lambda a: -a['n'])
+    solo = [c for c in leaders.values() if c['code'] not in attached]
+    orphan_list = []
+    for c in sorted([c for c in nonlead if c not in placed], key=lambda c: (by_code[c]['ft'] or 999999, c)):
+        orphan_list.append(_fx_stock_brief(by_code[c]))
+    return out, solo, others, orphan_list
+
+
+_fx_concept_cache = {'ts': 0, 'day': '', 'map': {}}
+
+
+def _fx_norm(t):
+    t = (t or '').strip()
+    for suf in ('概念股', '概念', '板块'):
+        if len(t) > len(suf) + 1 and t.endswith(suf):
+            t = t[:-len(suf)]
+            break
+    return t
+
+
+def _fx_keys(tag):
+    return {_fx_norm(a) for a in _fx_alias(tag) if a}
+
+
+def _fx_stock_concepts(day):
+    """全市场 {code: [名称, {归一化属性名}]}，只用与发酵树相同的两份开盘啦数据：
+    ① 涨停原因 + 简介（reason_tag / reason_brief 拆开，取该股最近一条涨停记录）；
+    ② 板块 + tags（sector_class.db：所属板块 + 全部 tags，与 K 线弹框/个股查询页「开盘啦」一致；再并入涨停记录的 plate_name / concepts）。"""
+    c = _fx_concept_cache
+    if c['map'] and c['day'] == day and time.time() - c['ts'] < 600:
+        return c['map']
+    cls = _sector_class_load()
+    out = {}
+
+    def add(code, name, tags):
+        ent = out.setdefault(code, [name or code, set()])
+        if name and ent[0] == code:
+            ent[0] = name
+        for t in tags:
+            t = (t or '').strip()
+            if t and not _fx_generic(t):
+                ent[1] |= _fx_keys(t)
+    for code in set(cls.get('plates', {})) | set(cls.get('tags', {})):
+        plates = cls.get('cur_plates', {}).get(code) or cls.get('plates', {}).get(code, [])
+        add(code, (cls.get('names') or {}).get(code), list(plates) + list(cls.get('tags', {}).get(code, [])))
+    _kpl_ensure_loaded()
+    for code, recs in _kpl_rows_by_stock.items():
+        if not recs:
+            continue
+        rec = max(recs, key=lambda r: r.get('date', ''))
+        tags = list(_split_reason_tag(rec.get('reason_tag') or '', rec.get('reason_brief') or []))
+        tags += str(rec.get('plate_name') or '').split(',') + str(rec.get('concepts') or '').replace(',', '、').split('、')
+        add(code, rec.get('stock_name'), tags)
+    c.update(ts=time.time(), day=day, map=out)
+    return out
+
+
+def _fx_cross(day, sealed, rows, is_latest, trees=None):
+    """竞价一字 + 开盘 10 分钟内快速涨停的票 → 它们的热属性（≥2 只）→ 全市场交叉：具备 ≥2 个热属性的票。"""
+    seeds = [x for x in sealed if x['ft'] and (x['ft'] <= 92530 or x['ft'] <= 94000)]
+    cnt = {}
+    for x in seeds:
+        for t in (x.get('rt') or x['tags']):          # 开盘一致票的涨停原因/简介（第一轮）里出现 ≥2 次的属性
+            cnt.setdefault(t, set()).add(x['code'])
+    # 热属性 = 属性发酵树里的属性 ∪ 开盘一致票的原因标签里出现 ≥2 次的属性（成员重叠的只留一个）
+    cand = [list(a['tags']) for a in (trees or [])] + [list(ts) for ts, codes in _fx_merge_tags({t: c for t, c in cnt.items() if len(c) >= 2})]
+    attrs, used = [], set()
+    for ts in cand:
+        keys = set()
+        for t in ts:
+            keys |= _fx_keys(t)
+        if not keys or keys & used:
+            continue
+        used |= keys
+        zt_n = sum(1 for x in sealed if any(_fx_keys(t) & keys for t in x['tags']))
+        names = [x['name'] for x in seeds if any(_fx_keys(t) & keys for t in x['tags'])]
+        attrs.append({'names': ts[:3], 'keys': keys, 'n': zt_n, 'seeds': names[:6], 'ns': len(names)})
+    attrs.sort(key=lambda a: (-a['n'], -a['ns']))
+    attrs = attrs[:12]
+    if len(attrs) < 2:
+        return {'attrs': [], 'stocks': [], 'pairs': [], 'seeds': len(seeds)}
+    pct_map = {}
+    if is_latest and rows:
+        pct_map = {r['stock_code']: r.get('change_pct') for r in rows}
+    else:
+        try:
+            import sqlite3
+            con = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'stocks_kline.db'))
+            pct_map = {c: p for c, p in con.execute('select stock_code,change_pct from kline_daily where trade_date=?', (day,))}
+            con.close()
+        except Exception:
+            pct_map = {}
+    zt_codes = {x['code'] for x in sealed}
+    stocks, pairs = [], {}
+    for code, (name, keys) in _fx_stock_concepts(day).items():
+        if not keys or (name and _sq_is_st(name)):
+            continue
+        hits = [i for i, a in enumerate(attrs) if a['keys'] & keys]
+        if len(hits) < 2:
+            continue
+        for i in range(len(hits)):
+            for j in range(i + 1, len(hits)):
+                pairs[(hits[i], hits[j])] = pairs.get((hits[i], hits[j]), 0) + 1
+        p = pct_map.get(code)
+        stocks.append({'code': code, 'name': name, 'board': _pulse_board(code), 'hits': hits, 'pct': (round(p, 2) if p is not None else None),
+                       'zt': 1 if code in zt_codes else 0, 'seed': 1 if any(x['code'] == code for x in seeds) else 0})
+    stocks.sort(key=lambda r: (-len(r['hits']), -(r['pct'] if r['pct'] is not None else -99)))
+    n3 = [r for r in stocks if len(r['hits']) >= 3]
+    n2 = [r for r in stocks if len(r['hits']) == 2]
+    keep = n3[:150] + n2[:350]
+    # 指定交集时只会用到同时命中两属性的票：保证每个热门交集的票都在列表里（交集内部按涨幅取前 60）
+    have = {r['code'] for r in keep}
+    for (i, j), _n in sorted(pairs.items(), key=lambda p: -p[1])[:25]:
+        extra = [r for r in stocks if i in r['hits'] and j in r['hits'] and r['code'] not in have]
+        extra.sort(key=lambda r: -(r['pct'] if r['pct'] is not None else -99))
+        for r in extra[:60]:
+            keep.append(r)
+            have.add(r['code'])
+    pl = [{'a': i, 'b': j, 'n': n} for (i, j), n in sorted(pairs.items(), key=lambda p: -p[1])[:25]]
+    for a in attrs:
+        a.pop('keys', None)
+    return {'attrs': attrs, 'stocks': keep, 'pairs': pl, 'seeds': len(seeds), 'n3': len(n3), 'n2': len(n2)}
+
+
+def _fx_build(date_req=''):
+    _fx_mv_load()
+    bj = _bj_now()
+    trading = _is_trading_hours()
+    tws = _shared_theme_wind_snapshot(top_n=10) or {}
+    today = bj.strftime('%Y-%m-%d')
+    auction = bool((not trading) and _is_live_quote_hours())          # 9:15~9:25 集合竞价：今日涨停池还没出来，用竞价快照补位
+    latest = today if auction else (tws.get('date') or today)
+    day = date_req if (date_req and date_req != latest) else latest
+    is_latest = (day == latest)
+    live = bool((trading or auction) and is_latest and day == today)
+    if auction and is_latest:
+        items = []
+    elif is_latest:
+        items = _fx_items_from_timeline(_pulse_timeline_with_zb(tws, trading), day)
+    else:
+        items = _fx_hist_items(day)
+    items = items + _fx_zb_items(day, bool(live and trading), {x['code'] for x in items})
+    rows = _trajectory_live_market_rows() if is_latest else []
+    if rows:
+        _fx_mv_update(rows)
+    sealed = [x for x in items if not x['zb']]
+    # 竞价/开盘初期涨停池尚未出现：用全市场快照里「开盘即接近涨停」的票补位（一字晋级 / 首板一字）
+    if live and rows:
+        have = {x['code'] for x in items}
+        p1 = _fx_prev_days(day, 1)
+        zs1 = _fx_zt_codes(p1[0]) if p1 else set()
+        for r in rows:
+            code = r['stock_code']
+            if code in have or _sq_is_st(r.get('stock_name')):
+                continue
+            pre, op, pct = r.get('pre_close'), r.get('open'), r.get('change_pct')
+            if not pre or not op or pct is None:
+                continue
+            lim = _fx_limit(code)
+            if (op / pre - 1) * 100 < lim * 0.97 or pct < lim * 0.97:
+                continue
+            lb = (_kpl_compute_lianban(code, p1[0]) + 1) if (code in zs1 and p1) else 1
+            try:
+                rt, plate = _fx_rt_plate(code, day)
+            except Exception:
+                rt, plate = [], []
+            tags = rt + [t for t in plate if t not in rt]
+            core = list(tags)
+            sealed.append({'code': code, 'name': r.get('stock_name') or code, 'ft': 92500, 'lb': lb, 'tags': tags, 'core': core, 'rt': rt, 'aux': plate,
+                           'extra': [],
+                           'zb': 0, 'zbn': 0, 'board': _pulse_board(code), 'auction': 1})
+    _fx_finalize(sealed + [x for x in items if x['zb']])
+    sealed.sort(key=lambda x: (x['ft'] or 999999, x['code']))
+    by_tag = {}
+    for x in sealed:
+        for t in x['tags']:
+            by_tag.setdefault(t, []).append(x)
+    # ① 亮瞎眼一致
+    pool = _fx_pool_info(day)
+    dz = _fx_classify(sealed, day)
+    cards = []
+    for d in dz:
+        pi = pool.get(d['code']) or {}
+        cards.append({'code': d['code'], 'name': d['name'], 'board': d['board'], 'kind': d['kind'], 'lb': d['lb'], 't': _fx_hms(d['ft']),
+                      'sec': d['ft'] or 999999, 'yz': 1 if d['yz'] else 0, 'auction': d.get('auction', 0), 'tags': d['tags'], 'rt': list(d.get('rt') or []), 'aux': list(d.get('aux') or []),
+                      'fund': pi.get('fund'), 'cmv': pi.get('cmv'), 'trend': _fx_seal_trend(d['code']) if live else None,
+                      })
+    for key, keyf in (('rk_t', lambda c: (c['sec'] // 100, -(c['lb'] or 0), -(c['fund'] or 0), c['code'])), ('rk_f', lambda c: -(c['fund'] or 0)),
+                      ('rk_s', lambda c: -((c['trend'] or {}).get('d') or 0))):
+        for i, c in enumerate(sorted(cards, key=keyf), 1):
+            c[key] = i
+    taken = {c['code'] for c in cards}
+    cards += _fx_big_caps(day, rows, by_tag, taken)
+    kind_rank = {k: i for i, k in enumerate(_FX_KIND_ORDER)}
+    cards.sort(key=lambda c: (kind_rank[c['kind']], -c['lb'], c['t'] or '99'))
+    zbs_today = [x for x in items if x['zb']]
+    attrs, solo, spont, orphans = _fx_attrs(sealed, by_tag, cards, zbs_today)
+    # 历史日（近 10 个交易日，含今日）
+    hist_days = _fx_prev_days(day, 9)[::-1]
+    day_items = {d: _fx_hist_items(d) for d in hist_days}
+    day_items[day] = items
+    days_all = hist_days + [day]
+    summaries, tagcnt = [], {}
+    for d in days_all:
+        its = day_items[d]
+        s = _fx_day_summary(d, its, [x for x in _fx_classify([x for x in its if not x['zb']], d)])
+        summaries.append(s)
+        c = {}
+        for x in its:
+            if not x['zb']:
+                for t in x['tags']:
+                    c[t] = c.get(t, 0) + 1
+        tagcnt[d] = c
+    # ② 新题材提案：今日首次（此前 5 个交易日未涨停过 / 仅零星）且 ≥2 只涨停，首只为首板
+    prior = days_all[-8:-1]          # 近 7 个交易日（不含今日）
+    prior_tags = set()
+    for d in prior:
+        for t, n in tagcnt[d].items():
+            if n >= 1:
+                prior_tags.update(_fx_alias(t))
+    propose = []
+    for ts, codes in _fx_merge_tags({t: {x['code'] for x in by_tag[t]} for t in by_tag if len(by_tag[t]) >= 2}):
+        if any(a in prior_tags for t in ts for a in _fx_alias(t)):
+            continue                 # 同一批票里只要有一个叫法近期出现过，就不是新题材（如「数字经济(量子科技)」= 量子科技）
+        mem = sorted([x for x in sealed if x['code'] in codes], key=lambda x: (x['ft'] or 999999, x['code']))
+        lead = next((x for x in mem if x['lb'] == 1), None)
+        if not lead:
+            continue
+        propose.append({'tags': ts[:3], 'n': len(mem), 'lead': _fx_stock_brief(lead),
+                        'follow': [_fx_stock_brief(x) for x in mem if x['code'] != lead['code']][:14]})
+    propose.sort(key=lambda p: (-p['n'], p['lead']['t'] or '99'))
+    propose = propose[:20]
+    # ③ 炸板发酵（每只炸板票都归入一个属性；找不到属性/同伴的进 zb_orphans）
+    zbs = [x for x in items if x['zb']]
+    zb_by_tag = {}
+    for x in zbs:
+        for t in x['tags']:
+            zb_by_tag.setdefault(t, set()).add(x['code'])
+    zb_group, zb_orphans = {}, []
+    for x in zbs:
+        okt = lambda t: len(zb_by_tag.get(t, ())) >= 2 or len(by_tag.get(t, [])) >= 1
+        cands = [t for t in (x.get('rt') or []) if okt(t)] or [t for t in (x.get('aux') or []) if okt(t)]      # 第一轮 原因+简介，第二轮 板块+tags
+        if not cands:
+            zb_orphans.append(x)
+            continue
+        best = max(cands, key=lambda t: (1 if t in x.get('core', []) else 0, len(zb_by_tag[t]), len(by_tag.get(t, []))))
+        zb_group.setdefault(best, set()).add(x['code'])
+    zb_cards = []
+    merged = {}
+    for t, codes in zb_group.items():
+        merged.setdefault(frozenset(codes), []).append(t)
+    for codes, ts in sorted(merged.items(), key=lambda p: -len(p[0])):
+        t0 = ts[0]
+        zlist = sorted([x for x in zbs if x['code'] in codes], key=lambda x: (x['ft'] or 999999, x['code']))
+        seal_same = [x for x in by_tag.get(t0, []) if not x['zbn']]
+        recap = [x for x in by_tag.get(t0, []) if x['zbn']]
+        zb_cards.append({'tags': ts[:3], 'zb': [_fx_stock_brief(x) for x in zlist], 'n_zb': len(zlist),
+                         'recap': [_fx_stock_brief(x) for x in recap[:10]],
+                         'sealed': [_fx_stock_brief(x) for x in seal_same[:12]], 'n_sealed': len(seal_same)})
+    zb_orphan_list = [_fx_stock_brief(x) for x in zb_orphans]
+    # ④ 题材结构：主升 / 轮动 / 提案
+    prop_tags = {t for p in propose for t in p['tags']}
+    struct = {'main': [], 'rotate': [], 'propose': []}
+    stats = {t: {x['code'] for x in by_tag[t]} for t in by_tag if len(by_tag[t]) >= 2}
+    for ts, codes in _fx_merge_tags(stats):
+        mem = sorted([x for x in sealed if x['code'] in codes], key=lambda x: (-x['lb'], x['ft'] or 999999))
+        t0 = max(ts, key=lambda t: sum(1 for d in days_all[-5:] if tagcnt[d].get(t, 0) >= 2))
+        series = [tagcnt[d].get(t0, 0) for d in days_all]
+        active = sum(1 for n in series[-5:] if n >= 2)
+        yest = series[-2] if len(series) > 1 else 0
+        row = {'tag': t0, 'alias': [t for t in ts if t != t0][:2], 'n': len(mem), 'maxlb': mem[0]['lb'],
+               'lead': mem[0]['name'], 'lead_code': mem[0]['code'], 'active': active, 'series': series,
+               'trend': 'up' if len(mem) > yest else ('down' if len(mem) < yest else 'flat'),
+               'zb': sum(1 for x in zbs if t0 in x['tags'])}
+        if ts[0] in prop_tags or any(t in prop_tags for t in ts):
+            struct['propose'].append(row)
+        elif active >= 3 and len(mem) >= 3:
+            struct['main'].append(row)
+        else:
+            struct['rotate'].append(row)
+    for k in struct:
+        struct[k].sort(key=lambda r: (-r['n'], -r['maxlb']))
+    struct['main'], struct['rotate'], struct['propose'] = struct['main'][:8], struct['rotate'][:10], struct['propose'][:8]
+    # ⑤ 10 日轨迹矩阵：近 10 日涨停合计最多的属性
+    tot = {}
+    for d in days_all:
+        for t, n in tagcnt[d].items():
+            if n >= 2:
+                tot[t] = tot.get(t, 0) + n
+    seen_vec, rows_m = set(), []
+    for t, _n in sorted(tot.items(), key=lambda p: -p[1]):
+        vec = tuple(tagcnt[d].get(t, 0) for d in days_all)
+        if vec in seen_vec:
+            continue
+        seen_vec.add(vec)
+        rows_m.append({'tag': t, 'v': list(vec)})
+        if len(rows_m) >= 14:
+            break
+    shown = {c['code'] for c in solo}
+    for a_ in attrs + spont:
+        shown |= {c['code'] for c in a_['leaders']} | {x['code'] for w in a_['waves'] for x in w['stocks']}
+    shown |= {x['code'] for x in orphans}
+    zshown = {x['code'] for z in zb_cards for x in z['zb']} | {x['code'] for x in zb_orphan_list}
+    cover = {'zt': len(sealed), 'zt_in': len(shown & {x['code'] for x in sealed}), 'zb': len(zbs), 'zb_in': len(zshown & {x['code'] for x in zbs})}
+    return {'date': day, 'latest': latest, 'live': live, 'trading': trading, 'updated': bj.strftime('%H:%M:%S'),
+            'stats': {'zt': len(sealed), 'zb': len(zbs), 'dz': len([c for c in cards if c['kind'] != 'big']),
+                      'big': len([c for c in cards if c['kind'] == 'big']), 'maxlb': max([x['lb'] for x in sealed] or [0])},
+            'dazzle': cards, 'attrs': attrs, 'solo': [c['code'] for c in solo], 'spont': spont, 'orphans': orphans, 'propose': propose, 'zbtheme': zb_cards,
+            'zb_orphans': zb_orphan_list, 'cover': cover, 'auction_phase': bool(auction and is_latest), 'struct': struct,
+            'days': summaries, 'matrix': {'days': days_all, 'rows': rows_m}, 'cross': _fx_cross(day, sealed, rows, is_latest, attrs)}
+
+
+_fx_pool_cache = {}      # ymd → (ts, {code: info})
+_fx_seal_hist = {}       # code → [(ts, 封板资金元)]，当日盘中采样，用于判断封单是否在加强
+_fx_seal_day = ['']
+_fx_pool_lock = threading.Lock()
+
+
+def _fx_pool_info(day, force=False):
+    """某日涨停池里的封板资金/市值：{code: {fund(亿), cmv, mv, last}}。盘中 12 秒缓存并采样封单曲线；历史日长缓存。"""
+    ymd = day.replace('-', '')
+    live = _is_trading_hours() and ymd == _bj_now().strftime('%Y%m%d')
+    c = _fx_pool_cache.get(ymd)
+    if c and not force and (not live and c[1] and time.time() - c[0] < 1800 or live and time.time() - c[0] < 12):
+        return c[1]
+    with _fx_pool_lock:
+        c = _fx_pool_cache.get(ymd)
+        if c and not force and (not live and c[1] and time.time() - c[0] < 1800 or live and time.time() - c[0] < 12):
+            return c[1]
+        info = {}
+        try:
+            import akshare as ak
+            df = ak.stock_zt_pool_em(date=ymd)
+            if df is not None and not df.empty:
+                for _, r in df.iterrows():
+                    code = str(r.get('代码') or '').zfill(6)
+                    fund = float(r.get('封板资金') or 0)
+                    info[code] = {'fund': round(fund / 1e8, 2), 'cmv': round(float(r.get('流通市值') or 0) / 1e8, 1),
+                                  'mv': round(float(r.get('总市值') or 0) / 1e8, 1), 'last': str(int(r.get('最后封板时间') or 0)).zfill(6)}
+                    if live:
+                        if _fx_seal_day[0] != ymd:
+                            _fx_seal_hist.clear()
+                            _fx_seal_day[0] = ymd
+                        h = _fx_seal_hist.setdefault(code, [])
+                        now = time.time()
+                        if not h or now - h[-1][0] >= 8:
+                            h.append((now, fund))
+                            if len(h) > 200:
+                                del h[:50]
+        except Exception as exc:
+            print('[F页] 涨停池封单拉取失败: %s' % str(exc)[:80])
+        if info or not c:
+            _fx_pool_cache[ymd] = (time.time(), info)
+        return _fx_pool_cache[ymd][1] if ymd in _fx_pool_cache else info
+
+
+def _fx_seal_trend(code):
+    """封单趋势：对比约 5 分钟前（至少 90 秒前）的封板资金。返回 {'d': 增减(亿), 'pct': 变化比例, 'state': up/down/flat, 'min': 对比分钟数} 或 None（样本不足）。"""
+    h = _fx_seal_hist.get(code)
+    if not h or len(h) < 2:
+        return None
+    now_ts, now_v = h[-1]
+    ref = None
+    for ts, v in h:
+        if ts >= now_ts - 600:
+            ref = (ts, v)
+            break
+    if not ref or now_ts - ref[0] < 90:
+        return None
+    d = now_v - ref[1]
+    pct = d / max(ref[1], 1e6)
+    state = 'up' if pct >= 0.1 else ('down' if pct <= -0.1 else 'flat')
+    return {'d': round(d / 1e8, 2), 'pct': round(pct * 100), 'state': state, 'min': round((now_ts - ref[0]) / 60, 1)}
+
+
+def _fx_seal_loop():
+    """盘中每 30 秒采样一次涨停池封单，保证打开 F 页时就有「封单加强/减弱」曲线。"""
+    while True:
+        try:
+            if _is_trading_hours():
+                _fx_pool_info(_bj_now().strftime('%Y-%m-%d'))
+        except Exception as exc:
+            print('[F页] 封单采样异常: %s' % exc)
+        time.sleep(30)
+
+
+def _fx_payload(date_req=''):
+    c = _fx_payload_cache.get(date_req)
+    live = _is_live_quote_hours()
+    ttl = 12 if live else 300
+    if c and time.time() - c[0] < ttl:
+        return c[1]
+    data = _fx_build(date_req)
+    data['active'], data['resume_in'] = _pulse_refresh_window()
+    _fx_payload_cache[date_req] = (time.time(), data)
+    return data
+
+
 def _feishu_pulse_loop():
     """盘中每 10 秒检查：出现新的脉冲（≥2只）或已有脉冲新增成员时，发一张完整卡片。
     （触发口径：任一脉冲 ≥2 只即触发；已有脉冲新增成员也触发。）
@@ -7661,7 +8632,8 @@ def _sina_full_market():
             continue
         rows[code] = {'stock_code': code, 'stock_name': str(x.get('name') or ''), 'price': _traj_num(x.get('trade')),
                       'change_pct': _traj_num(x.get('changepercent')), 'open': _traj_num(x.get('open')),
-                      'pre_close': _traj_num(x.get('settlement')), 'high': _traj_num(x.get('high'))}
+                      'pre_close': _traj_num(x.get('settlement')), 'high': _traj_num(x.get('high')),
+                      'mv': (_traj_num(x.get('mktcap')) or 0) / 1e4 or None}
     if len(rows) < total * 0.9:
         raise RuntimeError('新浪全市场不完整: %s/%s' % (len(rows), total))
     return list(rows.values())
@@ -7758,6 +8730,10 @@ def _trajectory_movers_refresh():
                 t0 = time.time()
                 rows = _live_rows_fill_auction(fn())
                 _live_market.update(rows=rows, by_code={r['stock_code']: r for r in rows}, ts=time.time(), src=name, err='')
+                try:
+                    _fx_mv_update(rows)
+                except Exception:
+                    pass
                 print('[盘中全市场] %s %d 只 %.1fs' % (name, len(rows), time.time() - t0))
                 return True
             except Exception as exc:
@@ -45094,6 +46070,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._respond_json({'ok': bool(ok), 'sim': sim, 'stocks': len(tl)}, cors_headers)
             except Exception as exc:
                 self._respond_json({'ok': False, 'error': str(exc)}, cors_headers)
+        elif path == '/api/fx_ferment':
+            # 验证「盘中发酵的票是否都由一字/开盘快封的票带出来」：近 N 个交易日逐日统计
+            try:
+                n = max(1, min(40, int(query.get('days', ['20'])[0])))
+                last = _get_latest_zt_data_date() or _bj_now().strftime('%Y-%m-%d')
+                days = _fx_prev_days(last, n - 1)[::-1] + [last]
+                if query.get('next'):
+                    self._respond_json({'days': [{'date': d, 'r': _fx_ferment_next(d, _fx_hist_items(d))} for d in days]}, cors_headers)
+                else:
+                    self._respond_json({'days': [dict(_fx_ferment(d, _fx_hist_items(d)), date=d) for d in days]}, cors_headers)
+            except Exception as e:
+                self._respond_json({'error': str(e)}, cors_headers)
+        elif path == '/api/fx_compass':
+            # F 页：风向标
+            try:
+                self._respond_json(_fx_payload(query.get('date', [''])[0].strip()), cors_headers)
+            except Exception as e:
+                import traceback
+                self._respond_json({'error': str(e), 'traceback': traceback.format_exc()}, cors_headers)
         elif path == '/api/pulse_live':
             # 手机 R 页：当前脉冲/异动 + 已脉冲/异动题材（与飞书推送同源）
             try:
@@ -47593,6 +48588,7 @@ def main():
         # 旧版实时增量/收盘推送已取消；只保留“完整细分题材晋级快照”。
         # 旧 webhook（晋级/TOP10/竞价）已全部取消，仅保留题材异动·题材脉冲推送。
         threading.Thread(target=_feishu_pulse_loop, daemon=True),
+        threading.Thread(target=_fx_seal_loop, daemon=True),
         # 盯盘「涨停板数量 TOP10」：盘中检查，出现新涨停成员时才发送完整卡片。
         threading.Thread(target=_auction_report_loop, daemon=True),
         threading.Thread(target=_zt_auto_startup, daemon=True),

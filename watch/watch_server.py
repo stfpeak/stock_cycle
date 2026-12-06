@@ -49,7 +49,7 @@ CERT_FILE = os.environ.get('WATCH_CERT') or os.path.join(_CERT_DIR, 'server.crt'
 KEY_FILE = os.environ.get('WATCH_KEY') or os.path.join(_CERT_DIR, 'server.key')
 
 PAGE_TTL = 30                      # 主页面 HTML 缓存秒数（页面是静态模板，数据走 /api）
-ASSETS = ('watch.css', 'watch_traj.js', 'watch_strong.js', 'watch_n.js', 'watch_r.js', 'watch.js')   # 注入顺序：样式 → 轨迹渲染器 → 页面组装
+ASSETS = ('watch.css', 'watch_traj.js', 'watch_strong.js', 'watch_n.js', 'watch_r.js', 'watch_f.js', 'watch.js')   # 注入顺序：样式 → 轨迹渲染器 → 页面组装
 GZIP_MIN = 1200                    # 小于该字节数不压缩
 
 _session = requests.Session()
@@ -76,6 +76,7 @@ CACHE_ROUTES = {
     '/api/ladder_trajectory': (16, 120),
     '/api/sector_ranking': (25, 300),
     '/api/hot_rank_100': (60, 600),
+    '/api/fx_compass': (12, 120),
 }
 HOT_WINDOW = 180                   # 近 180s 内有人访问过的接口才会被后台主动刷新
 
@@ -160,8 +161,8 @@ def _build_page(html):
         else:
             _log('警告：未找到「%s」启动请求，已保留（请检查 _TRIM_RULES）' % label)
     html = re.sub(r'<title>.*?</title>', '<title>实时盯盘</title>', html, count=1, flags=re.S)
-    inject = '<style>%s</style><script>%s</script><script>%s</script><script>%s</script><script>%s</script><script>%s</script>' % (
-        _read_asset('watch.css'), _read_asset('watch_traj.js'), _read_asset('watch_strong.js'), _read_asset('watch_n.js'), _read_asset('watch_r.js'), _read_asset('watch.js'))
+    inject = '<style>%s</style><script>%s</script><script>%s</script><script>%s</script><script>%s</script><script>%s</script><script>%s</script>' % (
+        _read_asset('watch.css'), _read_asset('watch_traj.js'), _read_asset('watch_strong.js'), _read_asset('watch_n.js'), _read_asset('watch_r.js'), _read_asset('watch_f.js'), _read_asset('watch.js'))
     # 首屏闪现主页面：原页 2MB，浏览器边解析边渲染，等到末尾注入的 watch.css 才隐藏原内容。
     # 这里把隐藏规则提前放进 <head>，并在 <body> 起始放一个加载占位（watch.js 启动后移除）。
     early = '<style>.container > h1,.container > .tabs,.container > p.sub,.container > .tab-content{display:none !important}' \
@@ -413,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         path = parts.path
         try:
-            if path in ('/', '/index.html', '/r') and self.command in ('GET', 'HEAD'):
+            if path in ('/', '/index.html', '/r', '/f') and self.command in ('GET', 'HEAD'):
                 return self._index()
             if path.startswith(STATIC_PREFIX + '_x/') and self.command in ('GET', 'HEAD'):
                 b = _BLOBS.get(os.path.basename(path))

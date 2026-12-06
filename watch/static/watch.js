@@ -1278,9 +1278,16 @@
         back.title = '回到表格上方的题材导航';
         back.onclick = function () { watchGoNav(); };
         document.body.appendChild(back);
+        var FOnly = location.pathname === '/f';
+        window.__watchFOnly = FOnly;
         var ROnly = location.pathname === '/r';          // 独立链接 /r：直接进入手机脉冲页，不加载盯盘主页的重型数据
         window.__watchROnly = ROnly;
         renderShell(root);
+        if (FOnly) {
+            watchOpenF();
+            var sp1 = document.getElementById('watchSplash'); if (sp1) sp1.remove();
+            return;
+        }
         if (ROnly) {
             watchOpenR();
             var sp0 = document.getElementById('watchSplash'); if (sp0) sp0.remove();
@@ -1300,8 +1307,24 @@
         setInterval(tick, REFRESH_MS);
         document.addEventListener('visibilitychange', function () { if (!document.hidden) tick(); });
         var sp = document.getElementById('watchSplash'); if (sp) sp.remove();
-        var go = (location.search.match(/[?&]go=([NTSR])/) || [])[1];      // 从 /r 页跳 N/T/S：/?go=N
+        var go = (location.search.match(/[?&]go=([FNTSR])/) || [])[1];      // 从 /r 页跳 N/T/S：/?go=N
         if (go) setTimeout(function () { watchGoPage(go); }, 300);
+        var jt = (location.search.match(/[?&]jt=([^&]+)/) || [])[1];         // 从 /f 点属性名：/?jt=题材 → 标签轨迹表加载后跳到该行
+        if (jt) {
+            try { jt = decodeURIComponent(jt); } catch (e) {}
+            var tries = 0, tm = setInterval(function () {
+                if (window.watchJumpThemeByName && watchJumpThemeByName(jt)) {
+                    clearInterval(tm);
+                    [800, 2500].forEach(function (ms) { setTimeout(function () {      // 页面还在加载变高，平滑滚动会被打断：稍后再瞬时对位一次
+                        var l = [].filter.call(document.querySelectorAll('tr.lt-theme-row .lt-tag-link'), function (x) { return x.textContent.trim() === jt; })[0];
+                        if (l) l.closest('tr').scrollIntoView({block: 'start'});
+                    }, ms); });
+                } else if (++tries > 40) {
+                    clearInterval(tm);
+                    if (typeof showToast === 'function') showToast('表格中暂无题材「' + jt + '」', 'info');
+                }
+            }, 500);
+        }
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
