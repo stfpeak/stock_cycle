@@ -48399,8 +48399,27 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'Not Found')
 
     def _respond(self, status, body, content_type='text/html; charset=utf-8', extra_headers=None):
+        gz = False
+        try:      # 云主机带宽小（约 120KB/s），首页 1.5MB 不压缩要 6~13 秒：文本/JSON 一律 gzip（浏览器都支持）
+            if len(body) > 1024 and 'gzip' in (self.headers.get('Accept-Encoding') or '') and \
+                    ('text/' in content_type or 'json' in content_type or 'javascript' in content_type):
+                key = (len(body), __import__('zlib').crc32(body)) if len(body) > 200000 else None
+                hit = _GZ_CACHE.get(key) if key else None
+                if hit is None:
+                    import gzip as _gzip
+                    hit = _gzip.compress(body, 5)
+                    if key:
+                        _GZ_CACHE.clear()
+                        _GZ_CACHE[key] = hit
+                body, gz = hit, True
+        except Exception:
+            gz = False
         self.send_response(status)
         self.send_header('Content-Type', content_type)
+        if gz:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
+        self.send_header('Content-Length', str(len(body)))
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -48413,6 +48432,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
+
+
+_GZ_CACHE = {}
 
 
 def main():
